@@ -196,6 +196,24 @@ def is_strong_beat(beat_in_bar: int, beats_per_bar_value: int) -> bool:
     return False
 
 
+def state_is_strong_beat(
+    state: BeatState,
+    meters: Optional[Mapping[int, MeterSpec]] = None,
+) -> bool:
+    """Strong-beat check aligned with ``MeterToken.strong_beats``.
+
+    Legality constraints in ``aimusic.planning.candidates`` treat
+    ``MeterToken.strong_beats`` as canonical (beat 3 in 5/4, beat 4
+    in 7/4). The bare ``is_strong_beat`` heuristic is only a fallback for meter specs that
+    do not declare strong beats.
+    """
+    meter_map = _resolve_meters(meters)
+    spec = meter_map.get(state.meter_id)
+    if spec is not None and spec.strong_beats:
+        return state.beat_in_bar in spec.strong_beats
+    return is_strong_beat(state.beat_in_bar, beats_per_bar(state.meter_id, meter_map))
+
+
 def beat_position_penalty(
     state: BeatState,
     meters: Optional[Mapping[int, MeterSpec]] = None,
@@ -210,8 +228,7 @@ def strong_beat_alignment(
     state: BeatState,
     meters: Optional[Mapping[int, MeterSpec]] = None,
 ) -> float:
-    beats = beats_per_bar(state.meter_id, meters)
-    return W_STRONG_BEAT_BIAS if is_strong_beat(state.beat_in_bar, beats) else 0.0
+    return W_STRONG_BEAT_BIAS if state_is_strong_beat(state, meters) else 0.0
 
 
 def boundary_alignment_score(
@@ -221,8 +238,7 @@ def boundary_alignment_score(
     if state.boundary_lvl <= 0:
         return 0.0
 
-    beats = beats_per_bar(state.meter_id, meters)
-    if is_strong_beat(state.beat_in_bar, beats):
+    if state_is_strong_beat(state, meters):
         return W_BOUNDARY_ON_STRONG * float(state.boundary_lvl)
     return -W_BOUNDARY_ON_WEAK_PENALTY * float(state.boundary_lvl)
 
@@ -237,8 +253,7 @@ def grouping_window_score(
         return 0.0
 
     onset_bonus = 0.25 if prev_state.boundary_lvl <= 0 else 0.0
-    next_beats = beats_per_bar(next_state.meter_id, meters)
-    next_strong = 0.35 if is_strong_beat(next_state.beat_in_bar, next_beats) else 0.0
+    next_strong = 0.35 if state_is_strong_beat(next_state, meters) else 0.0
     return (onset_bonus + next_strong) * float(curr_state.boundary_lvl)
 
 
@@ -246,8 +261,16 @@ def _resolve_vocabularies(vocabularies: Optional[Vocabularies]) -> Vocabularies:
     return DEFAULT_VOCABULARIES if vocabularies is None else vocabularies
 
 
-def _resolve_meters(meters: Optional[Mapping[int, MeterSpec]]) -> Mapping[int, MeterSpec]:
-    return DEFAULT_METERS if meters is None else meters
+def _resolve_meters(
+    meters: Optional[Mapping[int, MeterSpec]],
+    vocabularies: Optional[Vocabularies] = None,
+) -> Mapping[int, MeterSpec]:
+    """Resolve the meter map with precedence: explicit ``meters`` > ``vocabularies.meters`` > ``DEFAULT_METERS``."""
+    if meters is not None:
+        return meters
+    if vocabularies is not None:
+        return vocabularies.meters.id_map
+    return DEFAULT_METERS
 
 
 def _resolve_edo(vocabularies: Vocabularies, edo: Optional[int]) -> int:
@@ -342,8 +365,9 @@ def beat_position_validity_feature(
     *,
     tonal_metric: TonalMetric | None = None,
 ) -> float:
-    del prev_state, t, window, vocabularies, edo
-    return beat_position_penalty(next_state, meters)
+    del prev_state, t, window, edo
+    resolved_vocabs = _resolve_vocabularies(vocabularies)
+    return beat_position_penalty(next_state, _resolve_meters(meters, resolved_vocabs))
 
 
 def boundary_placement_feature(
@@ -357,8 +381,9 @@ def boundary_placement_feature(
     *,
     tonal_metric: TonalMetric | None = None,
 ) -> float:
-    del prev_state, t, window, vocabularies, edo
-    return boundary_alignment_score(next_state, meters)
+    del prev_state, t, window, edo
+    resolved_vocabs = _resolve_vocabularies(vocabularies)
+    return boundary_alignment_score(next_state, _resolve_meters(meters, resolved_vocabs))
 
 
 def strong_beat_bias_feature(
@@ -372,8 +397,9 @@ def strong_beat_bias_feature(
     *,
     tonal_metric: TonalMetric | None = None,
 ) -> float:
-    del prev_state, t, window, vocabularies, edo
-    return strong_beat_alignment(next_state, meters)
+    del prev_state, t, window, edo
+    resolved_vocabs = _resolve_vocabularies(vocabularies)
+    return strong_beat_alignment(next_state, _resolve_meters(meters, resolved_vocabs))
 
 
 def grouping_onset_feature(
@@ -406,10 +432,16 @@ def grouping_boundary_resolution_feature(
     *,
     tonal_metric: TonalMetric | None = None,
 ) -> float:
-    del t, vocabularies, edo
+    del t, edo
     if window is None:
         return 0.0
-    return grouping_window_score(prev_state, next_state, window.right_state, meters)
+    resolved_vocabs = _resolve_vocabularies(vocabularies)
+    return grouping_window_score(
+        prev_state,
+        next_state,
+        window.right_state,
+        _resolve_meters(meters, resolved_vocabs),
+    )
 
 
 def local_grouping_feature(
@@ -449,10 +481,9 @@ def grouping_downbeat_alignment_feature(
     del prev_state, t, window, vocabularies, edo
     if next_state.boundary_lvl < 2:
         return 0.0
-    beats = beats_per_bar(next_state.meter_id, meters)
     if next_state.beat_in_bar == 0:
         return 0.55 * float(next_state.boundary_lvl)
-    if is_strong_beat(next_state.beat_in_bar, beats):
+    if state_is_strong_beat(next_state, meters):
         return 0.2 * float(next_state.boundary_lvl)
     return -0.4 * float(next_state.boundary_lvl)
 
@@ -582,8 +613,7 @@ def role_meter_alignment_feature(
     if role is None:
         return -0.3
 
-    beats = beats_per_bar(next_state.meter_id, meters)
-    strong = is_strong_beat(next_state.beat_in_bar, beats)
+    strong = state_is_strong_beat(next_state, meters)
     if role.label == "cad":
         return 1.0 if strong else -1.0
     if role.label == "prep":
@@ -633,8 +663,7 @@ def head_anchor_feature(
     if head is None or chord is None:
         return -0.3
 
-    beats = beats_per_bar(next_state.meter_id, meters)
-    strong = is_strong_beat(next_state.beat_in_bar, beats)
+    strong = state_is_strong_beat(next_state, meters)
     label = head.label
     if label in {"root", "third", "fifth"}:
         return 0.9 if strong else 0.35

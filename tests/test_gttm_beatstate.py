@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import FrozenInstanceError
 
-from aimusic.core.config import PriorWeights
+from aimusic.core.config import PriorWeights, StyleConfig
 from aimusic.core.core_types import BeatState
 from aimusic.scoring.gttm_features import (
     BEATSTATE_FEATURES,
@@ -34,7 +34,7 @@ from aimusic.scoring.gttm_features import (
     weighted_feature_breakdown,
 )
 from aimusic.theory.tonal import nearest_roots, tonal_distance
-from aimusic.core.vocab import DEFAULT_VOCABULARIES
+from aimusic.core.vocab import DEFAULT_VOCABULARIES, build_default_vocabularies
 
 
 VOCABS = DEFAULT_VOCABULARIES
@@ -60,6 +60,30 @@ def state(
         role_id=VOCABS.roles.token_for_label(role).id,
         head_id=VOCABS.heads.token_for_label(head).id,
         groove_id=VOCABS.grooves.token_for_label(groove).id,
+    )
+
+
+def state_for_vocab(
+    vocabularies,
+    *,
+    meter: str,
+    beat: int = 0,
+    boundary: str = "none",
+    key: str = "C",
+    chord: str = "Cmaj",
+    role: str = "hold",
+    head: str = "root",
+    groove: str = "straight_8ths",
+) -> BeatState:
+    return BeatState(
+        meter_id=vocabularies.meters.token_for_label(meter).id,
+        beat_in_bar=beat,
+        boundary_lvl=vocabularies.boundaries.token_for_label(boundary).id,
+        key_id=vocabularies.keys.token_for_label(key).id,
+        chord_id=vocabularies.chords.token_for_label(chord).id,
+        role_id=vocabularies.roles.token_for_label(role).id,
+        head_id=vocabularies.heads.token_for_label(head).id,
+        groove_id=vocabularies.grooves.token_for_label(groove).id,
     )
 
 
@@ -272,6 +296,71 @@ class TestBeatStateAggregation(unittest.TestCase):
 
         self.assertGreater(good_score, bad_score)
         self.assertLess(good_energy, bad_energy)
+
+
+class TestMeterVocabularyAlignment(unittest.TestCase):
+    def _feature_vector(self, vocabularies, meter: str, beat: int, boundary: str = "none"):
+        prev = state_for_vocab(
+            vocabularies,
+            meter=meter,
+            beat=beat - 1,
+            chord="G7",
+            role="prep",
+            head="upper_approach",
+        )
+        next_state = state_for_vocab(
+            vocabularies,
+            meter=meter,
+            beat=beat,
+            boundary=boundary,
+            chord="Cmaj",
+            role="hold",
+            head="root",
+        )
+        return transition_feature_vector(prev, next_state, 0, vocabularies=vocabularies)
+
+    def test_style_meter_ids_drive_strong_beat_features(self):
+        vocabularies = build_default_vocabularies(
+            StyleConfig(allowed_meters=("4/4", "5/4", "7/4"))
+        )
+        self.assertEqual(
+            [(meter.id, meter.label) for meter in vocabularies.meters],
+            [(0, "4/4"), (1, "5/4"), (2, "7/4")],
+        )
+
+        five_four_beat_three = self._feature_vector(vocabularies, "5/4", 3, boundary="local")
+        seven_four_beat_four = self._feature_vector(vocabularies, "7/4", 4, boundary="local")
+        seven_four_beat_three = self._feature_vector(vocabularies, "7/4", 3, boundary="local")
+        five_four_beat_four = self._feature_vector(vocabularies, "5/4", 4)
+
+        self.assertAlmostEqual(five_four_beat_three["strong_beat_bias"], 0.15)
+        self.assertAlmostEqual(five_four_beat_three["boundary_placement"], 0.9)
+        self.assertAlmostEqual(seven_four_beat_four["strong_beat_bias"], 0.15)
+        self.assertAlmostEqual(seven_four_beat_four["boundary_placement"], 0.9)
+        self.assertAlmostEqual(seven_four_beat_three["strong_beat_bias"], 0.0)
+        self.assertAlmostEqual(seven_four_beat_three["boundary_placement"], -0.7)
+        self.assertAlmostEqual(five_four_beat_four["beat_position_validity"], 0.0)
+
+    def test_single_meter_vocab_does_not_fall_back_to_default_meter_ids(self):
+        vocabularies = build_default_vocabularies(StyleConfig(allowed_meters=("5/4",)))
+        beat_three = self._feature_vector(vocabularies, "5/4", 3, boundary="local")
+        beat_four = self._feature_vector(vocabularies, "5/4", 4)
+
+        self.assertAlmostEqual(beat_three["strong_beat_bias"], 0.15)
+        self.assertAlmostEqual(beat_three["boundary_placement"], 0.9)
+        self.assertAlmostEqual(beat_four["strong_beat_bias"], 0.0)
+        self.assertAlmostEqual(beat_four["beat_position_validity"], 0.0)
+
+    def test_custom_even_meter_uses_declared_strong_beats(self):
+        vocabularies = build_default_vocabularies(StyleConfig(allowed_meters=("6/4",)))
+        meter = vocabularies.meters.token_for_label("6/4")
+        self.assertEqual(meter.strong_beats, (0,))
+
+        features = self._feature_vector(vocabularies, "6/4", 3, boundary="local")
+
+        self.assertAlmostEqual(features["strong_beat_bias"], 0.0)
+        self.assertAlmostEqual(features["boundary_placement"], -0.7)
+        self.assertAlmostEqual(features["beat_position_validity"], 0.0)
 
 
 class TestCaching(unittest.TestCase):
