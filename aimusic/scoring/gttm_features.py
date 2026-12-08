@@ -478,12 +478,13 @@ def grouping_downbeat_alignment_feature(
     *,
     tonal_metric: TonalMetric | None = None,
 ) -> float:
-    del prev_state, t, window, vocabularies, edo
+    del prev_state, t, window, edo
     if next_state.boundary_lvl < 2:
         return 0.0
     if next_state.beat_in_bar == 0:
         return 0.55 * float(next_state.boundary_lvl)
-    if state_is_strong_beat(next_state, meters):
+    resolved_vocabs = _resolve_vocabularies(vocabularies)
+    if state_is_strong_beat(next_state, _resolve_meters(meters, resolved_vocabs)):
         return 0.2 * float(next_state.boundary_lvl)
     return -0.4 * float(next_state.boundary_lvl)
 
@@ -613,7 +614,7 @@ def role_meter_alignment_feature(
     if role is None:
         return -0.3
 
-    strong = state_is_strong_beat(next_state, meters)
+    strong = state_is_strong_beat(next_state, _resolve_meters(meters, resolved_vocabs))
     if role.label == "cad":
         return 1.0 if strong else -1.0
     if role.label == "prep":
@@ -663,7 +664,7 @@ def head_anchor_feature(
     if head is None or chord is None:
         return -0.3
 
-    strong = state_is_strong_beat(next_state, meters)
+    strong = state_is_strong_beat(next_state, _resolve_meters(meters, resolved_vocabs))
     label = head.label
     if label in {"root", "third", "fifth"}:
         return 0.9 if strong else 0.35
@@ -845,8 +846,8 @@ def transition_feature_vector(
     tonal_metric: TonalMetric | None = None,
 ) -> Dict[str, float]:
     """Compute the raw BeatState feature vector for one transition."""
-    meter_map = _resolve_meters(meters)
     resolved_vocabs = _resolve_vocabularies(vocabularies)
+    meter_map = _resolve_meters(meters, resolved_vocabs)
     resolved_edo = _resolve_edo(resolved_vocabs, edo)
     validate_vocabulary_compatibility(resolved_vocabs, resolved_edo)
     return {
