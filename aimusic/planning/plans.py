@@ -19,7 +19,7 @@ from aimusic.core.config import (
     StyleConfig,
 )
 from aimusic.core.core_types import BeatState, EndpointDistribution, Layer, Score
-from aimusic.core.rng import RNGKey, allocate_named_keys, random_unit
+from aimusic.core.rng import RNGKey, allocate_named_keys, randint, random_unit
 from aimusic.core.protocols import ScoreRenderer, ScoreDecoder, TonalMetric
 from aimusic.core.component_types import RenderResult
 from aimusic.planning.protocols import CandidateGenerator
@@ -481,9 +481,12 @@ def _meter_ids(style_config: StyleConfig, vocabularies: Vocabularies) -> Tuple[i
 
 
 def _key_anchor_ids(run_config: MethodARunConfig, vocabularies: Vocabularies) -> Tuple[int, ...]:
-    fifth = get_fifth_steps(run_config.edo) % len(vocabularies.keys)
-    anchors = (0, fifth, len(vocabularies.keys) // 2)
-    return tuple(dict.fromkeys(anchor % len(vocabularies.keys) for anchor in anchors))
+    """Seeded tonic first, then its dominant and subdominant."""
+    key_count = len(vocabularies.keys)
+    tonic, _ = randint(RNGKey(seed=run_config.seed).derive("plan.tonic"), 0, key_count)
+    fifth = get_fifth_steps(run_config.edo)
+    anchors = (tonic, tonic + fifth, tonic - fifth)
+    return tuple(dict.fromkeys(anchor % key_count for anchor in anchors))
 
 
 def _chord_id_for(key_id: int, quality: str, vocabularies: Vocabularies) -> int:

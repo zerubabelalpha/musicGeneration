@@ -159,7 +159,9 @@ class TestTinyVocabularyRecall(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.style = StyleConfig(allowed_meters=("4/4",), groove_families=("straight",))
+        # 3 roots x the first 4 qualities: tiny enough for the exhaustive baseline.
+        cls.style = StyleConfig(allowed_meters=("4/4",), groove_families=("straight",),
+                                chord_vocabulary_size=12)
         cls.vocabs = build_tonal_context(3, cls.style).vocabularies
         cls.prev = BeatState(
             meter_id=cls.vocabs.meters.token_for_label("4/4").id,

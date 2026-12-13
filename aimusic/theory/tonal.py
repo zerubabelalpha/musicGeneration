@@ -36,6 +36,12 @@ def get_fifth_steps(edo: int) -> int:
     return round(7 * edo / 12)
 
 
+def diatonic_pitch_classes(tonic_pc: int, edo: int = 12) -> FrozenSet[int]:
+    """Major-scale pitch classes as a chain of fifths (IV..VII), EDO-generic."""
+    fifth = get_fifth_steps(edo)
+    return frozenset(pc(tonic_pc + k * fifth, edo) for k in range(-1, 6))
+
+
 def get_fourth_steps(edo: int) -> int:
     """Number of EDO steps in a perfect fourth (≈ 5/12 of the octave)."""
     return round(5 * edo / 12)

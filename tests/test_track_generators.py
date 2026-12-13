@@ -247,7 +247,7 @@ class TestDeterministicActivationPolicy(unittest.TestCase):
     def test_fixed_policy_is_key_independent(self):
         states = (state(chord="Cmaj"), state(beat=1, chord="G7"), state(beat=2, chord="Amin"))
         windows = _build_windows(states)
-        config = DecodeConfig(lead_density=0.5)  # deterministic_activation=True (default)
+        config = DecodeConfig(lead_density=0.5, deterministic_activation=True)
 
         events_a, _, _ = _run_track(
             states, windows, key=RNGKey(seed=1), initial_decoder_state=LeadDecoderState(),

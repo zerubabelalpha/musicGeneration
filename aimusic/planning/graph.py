@@ -128,7 +128,10 @@ def _pruning_score(
         edo=edo,
         tonal_metric=tonal_metric,
     )
-    horizon_scale = max(1, steps_remaining)
+    # Squared: the pull toward the endpoints matters only in the last few
+    # steps. Linear scaling (~7/3 for I->IV with 3 steps left) pruned every
+    # non-tonic chord from the final third of the graph.
+    horizon_scale = max(1, steps_remaining) ** 2
     return float(best_incoming_log_mass - (endpoint_distance / horizon_scale))
 
 

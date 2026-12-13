@@ -153,3 +153,16 @@ cython_debug/
 # OpenCode / agent tooling (per-checkout, not shared)
 .codegraph/
 opencode.jsonc
+
+
+#####
+
+analyze_manifest.py
+analyze_output.py
+tests/test_variety.py
+reports
+outputs_probe
+graphify-out
+corpus
+bundles
+test_fixes

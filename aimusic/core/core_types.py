@@ -273,8 +273,15 @@ class Score:
     note_events: Tuple[NoteEvent, ...] = ()
     ticks_per_beat: int = 480
     tempo_bpm: float = 120.0
+    # (numerator, denominator) written to MIDI; None leaves readers at 4/4.
+    time_signature: Tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
+        if self.time_signature is not None:
+            numerator, denominator = (int(value) for value in self.time_signature)
+            if numerator < 1 or denominator < 1 or denominator & (denominator - 1):
+                raise ValueError("time_signature must be (beats >= 1, power-of-two note value).")
+            object.__setattr__(self, "time_signature", (numerator, denominator))
         note_events = tuple(self.note_events)
         if any(not isinstance(event, NoteEvent) for event in note_events):
             raise TypeError("note_events must contain only NoteEvent instances.")
@@ -304,6 +311,8 @@ class Score:
             "tempo_bpm": self.tempo_bpm,
             "track_event_counts": self.track_event_counts(),
             "note_events": [event.to_dict() for event in self.note_events],
+            **({} if self.time_signature is None
+               else {"time_signature": list(self.time_signature)}),
         }
 
     def pretty(self, *, max_events: int = 3) -> str:
@@ -339,6 +348,9 @@ class Score:
             kwargs["ticks_per_beat"] = data["ticks_per_beat"]
         if "tempo_bpm" in data:
             kwargs["tempo_bpm"] = data["tempo_bpm"]
+        if "time_signature" in data:
+            kwargs["time_signature"] = tuple(_require_list(
+                "Score field 'time_signature'", data["time_signature"]))
 
         try:
             score = cls(**kwargs)  # type: ignore[arg-type]

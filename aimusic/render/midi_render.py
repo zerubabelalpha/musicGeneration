@@ -433,6 +433,10 @@ def _build_multitrack_midi(
     conductor.append(
         mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(score.tempo_bpm), time=0)
     )
+    if score.time_signature is not None:
+        numerator, denominator = score.time_signature
+        conductor.append(mido.MetaMessage(
+            "time_signature", numerator=numerator, denominator=denominator, time=0))
     if edo.config.microtonal_rendering_method == MicrotonalRendering.MTS and melodic_channels:
         conductor.append(_mts_tuning_sysex(edo))
     elif melodic_channels:

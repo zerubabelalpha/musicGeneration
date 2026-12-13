@@ -15,7 +15,7 @@ class TestVocabExport(unittest.TestCase):
         self.assertEqual(len(exported["beat_position"]), 7)
         self.assertEqual(len(exported["boundary"]), 4)
         self.assertEqual(len(exported["key"]), 12)
-        self.assertEqual(len(exported["chord"]), 48)
+        self.assertEqual(len(exported["chord"]), 96)
         self.assertEqual(len(exported["role"]), 4)
         self.assertEqual(len(exported["head"]), 8)
         self.assertEqual(len(exported["groove"]), 5)

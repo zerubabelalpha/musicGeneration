@@ -224,16 +224,19 @@ class TestDecodeTracks(unittest.TestCase):
             include_terminal_state=True,
         )
         chord_pcs = chord_pitch_classes(0, "maj", 12)
+        # Head anchors sit on the beat; off-beat events are passing tones.
+        head_events = [event for event in lead_events if event.ton % 480 == 0]
 
-        self.assertEqual(len(lead_events), 3)
-        for event in lead_events:
+        self.assertEqual(len(head_events), 3)
+        for event in head_events:
             self.assertIn(event.h % 12, chord_pcs)
 
     def test_major_chord_seventh_head_uses_major_seventh(self):
         path = (state(chord="Cmaj", head="seventh"),)
 
         lead_events = generate_lead_events(
-            path, vocabularies=VOCABS, include_terminal_state=True
+            path, decode_config=DecodeConfig(lead_density=1.0),
+            vocabularies=VOCABS, include_terminal_state=True,
         )
 
         self.assertEqual(len(lead_events), 1)

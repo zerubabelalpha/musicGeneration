@@ -6,7 +6,7 @@ import unittest
 from fractions import Fraction
 
 import mido
-from hypothesis import given, strategies as st
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 
 def track(*events):
@@ -80,6 +80,8 @@ class TestMidiEvents(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parsed.events[0].message.time = 9
 
+    # Generation is trivial; full-suite CPU load (jax tests) tripped the speed check.
+    @settings(suppress_health_check=[HealthCheck.too_slow])
     @given(st.lists(st.integers(0, 127), min_size=1, max_size=30))
     def test_equal_tick_controller_order_round_trips(self, values):
         from aimusic.audio.midi_events import MidiEvents

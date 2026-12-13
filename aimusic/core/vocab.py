@@ -24,7 +24,8 @@ PITCH_CLASS_NAMES_12: Tuple[str, ...] = (
 
 DEFAULT_METER_SIGNATURES: Tuple[str, ...] = ("4/4", "3/4", "5/4", "7/4")
 DEFAULT_GROOVE_FAMILIES: Tuple[str, ...] = ("straight", "syncopated", "swing")
-CORE_CHORD_QUALITIES: Tuple[str, ...] = ("maj", "min", "7", "dim")
+# Order matters: chord_vocabulary_size selects a prefix of this tuple.
+CORE_CHORD_QUALITIES: Tuple[str, ...] = ("maj", "min", "7", "dim", "maj7", "m7", "m7b5", "sus4")
 
 
 class _TokenLike(Protocol):

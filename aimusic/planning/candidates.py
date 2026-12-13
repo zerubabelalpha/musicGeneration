@@ -123,12 +123,12 @@ def _role_id(label: str, vocabularies: Vocabularies) -> int:
 
 def _qualities_for_role(role_label: str) -> Tuple[str, ...]:
     if role_label == "cad":
-        return ("maj", "min")
+        return ("maj", "min", "maj7")
     if role_label == "prep":
-        return ("7", "min", "dim")
+        return ("7", "min", "dim", "m7", "m7b5")
     if role_label == "change":
-        return ("maj", "min", "7", "dim")
-    return ("maj", "min", "7")
+        return ("maj", "min", "7", "dim", "maj7", "m7")
+    return ("maj", "min", "7", "maj7", "m7")
 
 
 def _chord_ids_for_root(
@@ -441,11 +441,15 @@ def propose_chord_ids(
     for root_pc in nearest_roots_for_metric(prev_chord.root_pc, resolved_edo, limit=2, tonal_metric=tonal_metric):
         proposals.extend(_chord_ids_for_root(root_pc, _qualities_for_role(role_label), vocabularies))
 
-    if role_label == "cad":
-        proposals.extend(_chord_ids_for_root(key_root, ("maj", "min"), vocabularies))
-    else:
-        proposals.extend(_chord_ids_for_root(key_root, ("maj", "min"), vocabularies))
-        proposals.extend(_chord_ids_for_root(dominant_root, ("7",), vocabularies))
+    proposals.extend(_chord_ids_for_root(key_root, ("maj", "min", "maj7"), vocabularies))
+    if role_label != "cad":
+        # sus4 only as a suspension on V before it resolves, not as a colour anywhere.
+        proposals.extend(_chord_ids_for_root(
+            dominant_root, ("7", "sus4") if role_label == "prep" else ("7",), vocabularies))
+        # ii and vi: diatonic minor chords two/three fifths above the tonic.
+        for fifths in (2, 3):
+            minor_root = (key_root + fifths * get_fifth_steps(resolved_edo)) % resolved_edo
+            proposals.extend(_chord_ids_for_root(minor_root, ("min", "m7"), vocabularies))
 
     proposals.extend(
         _top_k_prior_chord_ids(

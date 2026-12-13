@@ -26,6 +26,7 @@ from aimusic.core.core_types import Score, ScoreValidationError
 from aimusic.core.protocols import ScoreRenderer, ScoreDecoder, TonalMetric
 from aimusic.core.component_types import RenderRequest
 from aimusic.app.components import ComponentConfig, create_components, load_component_config
+from aimusic.app.styles import STYLE_PRESETS, resolve_style
 from aimusic.render.midi_adapter import MidiRenderSettings
 from aimusic.core.rng import RNGKey
 from aimusic.core.vocab import DEFAULT_GROOVE_FAMILIES, DEFAULT_METER_SIGNATURES
@@ -236,6 +237,7 @@ def handle_generate(
                 "run_config": run_config,
                 "meter": args.meter,
                 "groove_family": args.groove_family,
+                "style": getattr(args, "style", None),
                 "tempo_bpm": args.tempo_bpm,
                 "output_dir": args.out,
                 "track_instruments": _build_track_instruments(args),
@@ -503,7 +505,11 @@ def main() -> None:
 
     gen_parser = subparsers.add_parser("generate", help="Generate a new score")
     gen_parser.add_argument("--seed", type=int, default=42)
-    gen_parser.add_argument("--beats", type=int, default=8)
+    gen_parser.add_argument("--beats", type=int, default=32)
+    gen_parser.add_argument(
+        "--style", choices=["auto", "none", *sorted(STYLE_PRESETS)], default="auto",
+        help="auto (default): groove, meter, tempo, densities and instruments drawn from the seed; "
+             "none: plain defaults; or a named preset. Explicit flags override.")
     gen_parser.add_argument("--sections", nargs="+", help="Ordered section names; enables one SB solve per section.")
     gen_parser.add_argument("--max-horizon-per-solve", type=int, help="Maximum beat transitions in any one graph/SB solve.")
     gen_parser.add_argument("--edo", type=int, default=12)
@@ -607,6 +613,10 @@ def main() -> None:
     midi_parser.set_defaults(func=handle_render_midi)
 
     args = parser.parse_args()
+    style_defaults = resolve_style(getattr(args, "style", None), getattr(args, "seed", 0))
+    if style_defaults:
+        gen_parser.set_defaults(**style_defaults)
+        args = parser.parse_args()
     args.func(args)
 
 if __name__ == "__main__":

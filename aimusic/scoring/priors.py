@@ -688,6 +688,14 @@ class TransitionScoreBreakdown:
     final_log_weight: float
 
 
+def _piece_time(query: PriorQuery) -> int:
+    """Beat index in the whole piece: section solves restart time at 0, but
+    position-dependent features (phrase harmony) must see where the section sits."""
+    metadata = () if query.context is None else query.context.metadata
+    offset = next((int(value) for name, value in metadata if name == "section_start"), 0)
+    return query.time_index + offset
+
+
 def _transition_score_breakdown_from_data_logp(
     query: PriorQuery,
     data_logp: float,
@@ -699,10 +707,11 @@ def _transition_score_breakdown_from_data_logp(
     edo: Optional[int] = None,
     tonal_metric: TonalMetric | None = None,
 ) -> TransitionScoreBreakdown:
+    feature_time = _piece_time(query)
     raw = transition_feature_vector(
         query.prev_state,
         query.next_state,
-        query.time_index,
+        feature_time,
         window=window,
         meters=meters,
         vocabularies=vocabularies,
@@ -712,7 +721,7 @@ def _transition_score_breakdown_from_data_logp(
     weighted = weighted_feature_breakdown(
         query.prev_state,
         query.next_state,
-        query.time_index,
+        feature_time,
         window=window,
         meters=meters,
         vocabularies=vocabularies,

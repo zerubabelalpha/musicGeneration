@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import (
+    FrozenSet,
     Generic,
     Iterable,
     Optional,
@@ -23,7 +24,13 @@ from aimusic.core.vocab import (
     Vocabularies,
     validate_vocabulary_compatibility,
 )
-from aimusic.theory.tonal import chord_pitch_classes, get_fifth_steps, pc
+from aimusic.theory.tonal import (
+    chord_pitch_classes,
+    diatonic_pitch_classes,
+    get_fifth_steps,
+    is_minorish,
+    pc,
+)
 
 
 DEFAULT_TICKS_PER_BEAT = 480
@@ -32,7 +39,21 @@ DRUM_PITCHES = {
     "snare": 38,
     "hat_closed": 42,
     "hat_open": 46,
+    "crash": 49,
+    "tom_high": 50,
+    "tom_mid": 47,
+    "tom_low": 45,
 }
+# Onsets within one beat, as fractions of the beat, per (groove family,
+# subdivision). Swing delays the offbeat to the triplet position.
+GROOVE_ONSETS = {
+    ("straight", 8): (0.0, 0.5),
+    ("straight", 16): (0.0, 0.25, 0.5, 0.75),
+    ("syncopated", 8): (0.0, 0.75),
+    ("syncopated", 16): (0.0, 0.25, 0.75),
+    ("swing", 8): (0.0, 2 / 3),
+}
+PHRASE_BARS = 4
 
 
 # ---------------------------------------------------------------------------
@@ -153,19 +174,55 @@ def _build_windows(states: Sequence[BeatState]) -> Tuple[BeatWindow, ...]:
 
 
 def _activation_unit(
-    key: RNGKey, decode_config: DecodeConfig, window: BeatWindow
+    key: RNGKey, decode_config: DecodeConfig, window: BeatWindow, slot: int = 0
 ) -> Tuple[float, RNGKey]:
     """Per-beat activation draw in [0, 1), plus the advanced key.
 
-    `decode_config.deterministic_activation=True` (the default) reproduces
-    the original beat-index-hash policy exactly -- a fixed policy that still
-    advances the key once per beat. Setting it False draws a genuine random
-    unit from `key` instead: the seam where a probabilistic activation
-    policy plugs in without touching any `gen_*` call site.
+    By default (`deterministic_activation=False`) this is a seeded random
+    unit drawn from `key`, so rhythm varies with the seed. Setting it True
+    uses the fixed beat-index hash (``slot`` selects a sub-beat onset), which
+    is key-independent and still advances the key once per draw.
     """
     if decode_config.deterministic_activation:
-        return ((window.beat_index * 37) % 100) / 100.0, key.next_key()
+        return ((window.beat_index * 37 + slot * 53) % 100) / 100.0, key.next_key()
     return random_unit(key)
+
+
+def _phrase_unit(
+    key: RNGKey, decode_config: DecodeConfig, window: BeatWindow, beats_per_bar: int, name: str
+) -> float:
+    """Draw in [0, 1) shared by every bar of a PHRASE_BARS phrase, so patterns repeat in it.
+
+    Keyed by the track seed (constant across beats) and the phrase index, so it
+    needs no decoder state; the fixed policy uses seed 0 and stays key-independent.
+    """
+    phrase = window.beat_index // (PHRASE_BARS * beats_per_bar)
+    seed = 0 if decode_config.deterministic_activation else key.seed
+    unit, _ = random_unit(RNGKey(seed=seed).derive(f"{name}.{phrase}"))
+    return unit
+
+
+def _plays_beat(
+    key: RNGKey, decode_config: DecodeConfig, window: BeatWindow, beats_per_bar: int,
+    density: float, *, strong: bool, track: str, beat_in_bar: int,
+) -> bool:
+    """Strong beats always sound; weak beats follow the phrase's pattern at ``density``."""
+    if density <= 0.0:
+        return False
+    return strong or _phrase_unit(key, decode_config, window, beats_per_bar,
+                                  f"{track}.{beat_in_bar}") < density
+
+
+def _key_scale(state: BeatState, vocabularies: Vocabularies, edo: int) -> FrozenSet[int]:
+    return diatonic_pitch_classes(vocabularies.keys.token_for_id(state.key_id).root_pc, edo)
+
+
+def _scale_step(pitch: int, direction: int, scale: FrozenSet[int], edo: int) -> int:
+    """Nearest pitch from ``pitch`` in ``direction`` whose pitch class is in ``scale``."""
+    step = pitch + direction
+    while pc(step, edo) not in scale and abs(step - pitch) < edo:
+        step += direction
+    return step
 
 
 def _run_track(
@@ -271,15 +328,6 @@ def _unit_to_expression(tension: float, decode_config: DecodeConfig) -> float:
     return low + ((high - low) * tension)
 
 
-def _should_emit(
-    track_density: float, activation_unit: float, tension: float, *, strong: bool
-) -> bool:
-    if track_density <= 0.0:
-        return False
-    activation = track_density + (0.15 * tension) + (0.2 if strong else 0.0)
-    return activation_unit < min(1.0, activation)
-
-
 def build_subbeat_grid(
     path: Sequence[BeatState],
     *,
@@ -304,14 +352,21 @@ def build_subbeat_grid(
     return tuple(grids)
 
 
-def _family_offsets(groove: GrooveToken, subbeats_per_beat: int) -> Tuple[int, ...]:
-    if groove.family == "straight":
-        return (0, 2) if subbeats_per_beat >= 4 else (0,)
-    if groove.family == "syncopated":
-        return (0, 3) if subbeats_per_beat >= 4 else (0,)
+def _groove_onsets(
+    groove: GrooveToken, subbeats_per_beat: int, ticks_per_beat: int
+) -> Tuple[int, ...]:
+    """Tick offsets within one beat for a groove.
+
+    Straight and syncopated onsets snap to the sub-beat grid; swing keeps its
+    delayed (triplet) offbeat off-grid, since that delay is what swing is.
+    """
+    fractions = GROOVE_ONSETS.get((groove.family, groove.subdivision), (0.0,))
     if groove.family == "swing":
-        return (0, 2) if subbeats_per_beat >= 3 else (0,)
-    return (0,)
+        ticks = (round(f * ticks_per_beat) for f in fractions)
+    else:
+        step = ticks_per_beat // subbeats_per_beat
+        ticks = (round(f * subbeats_per_beat) * step for f in fractions)
+    return tuple(dict.fromkeys(t for t in ticks if t < ticks_per_beat))
 
 
 def _fit_pitch_to_register(pitch_pc: int, register: tuple[int, int], edo: int) -> int:
@@ -360,12 +415,17 @@ def _head_pitch_class(state: BeatState, vocabularies: Vocabularies, edo: int) ->
         "dim": diminished_seventh,
         "dim7": diminished_seventh,
     }.get(chord.quality, minor_seventh)
+    if chord.quality.startswith("sus4"):
+        third = 5
+    elif is_minorish(chord.quality) or chord.quality.startswith("dim"):
+        third = 3
+    else:
+        third = 4
+    diminished = chord.quality in ("dim", "dim7", "m7b5")
     intervals = {
         "root": 0,
-        "third": round(4 * edo / 12)
-        if chord.quality != "min" and chord.quality != "dim"
-        else round(3 * edo / 12),
-        "fifth": get_fifth_steps(edo),
+        "third": round(third * edo / 12),
+        "fifth": round(6 * edo / 12) if diminished else get_fifth_steps(edo),
         "seventh": seventh_interval,
         "upper_approach": 1,
         "lower_approach": -1,
@@ -472,10 +532,12 @@ def gen_bass(
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> TrackStepResult[BassDecoderState]:
     """Pure per-beat bass generator (REQ-11)."""
-    activation_unit, key = _activation_unit(key, decode_config, window)
+    key = key.next_key()
     tension = _tension_level(state, vocabularies)
     strong = state.beat_in_bar in _strong_beats(state, vocabularies)
-    if not _should_emit(decode_config.bass_density, activation_unit, tension, strong=strong):
+    if not _plays_beat(key, decode_config, window, _meter_beats(state, vocabularies),
+                       decode_config.bass_density, strong=strong, track="bass",
+                       beat_in_bar=state.beat_in_bar):
         return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
 
     chord = _chord_token(state, vocabularies)
@@ -492,16 +554,48 @@ def gen_bass(
         pitch = _fit_pitch_to_register(chord.root_pc, decode_config.bass_register, edo)
     ton = window.beat_index * ticks_per_beat
     duration = ticks_per_beat if role != "change" else ticks_per_beat // 2
+    velocity = _unit_to_velocity(tension, decode_config)
+    expression = _unit_to_expression(tension, decode_config)
+    low, high = decode_config.bass_register
+    scale = _key_scale(state, vocabularies, edo)
+    groove = _groove_token(state, vocabularies)
+    onsets = _groove_onsets(groove, decode_config.subbeats_per_beat, ticks_per_beat)
+    next_root = (None if window.next_state is None
+                 else _chord_token(window.next_state, vocabularies).root_pc)
+    arrival = (state.beat_in_bar == 0 or window.prev_state is None
+               or _chord_token(window.prev_state, vocabularies).root_pc != chord.root_pc)
+    approach: Optional[Tuple[int, int]] = None
+    if groove.family == "swing":
+        # Walking bass, one note per beat: root on arrival, a scale step into the
+        # next root just before it, other chord tones in between.
+        duration = ticks_per_beat
+        if arrival:
+            pitch = _nearest_pitch(prev_pitch, (chord.root_pc,), (low, high), edo)
+        elif next_root is not None and next_root != chord.root_pc:
+            target = _nearest_pitch(prev_pitch, (next_root,), (low, high), edo)
+            sides = (1, -1) if prev_pitch is not None and prev_pitch > target else (-1, 1)
+            steps = [min(max(_scale_step(target, side, scale, edo), low), high) for side in sides]
+            pitch = next((step for step in steps if step != prev_pitch), steps[0])
+        elif prev_pitch is not None:
+            tones = tuple(t for t in chord_pitch_classes(chord.root_pc, chord.quality, edo)
+                          if t != pc(prev_pitch, edo))
+            pitch = _nearest_pitch(prev_pitch, tones or (chord.root_pc,), (low, high), edo)
+    elif next_root is not None and next_root != chord.root_pc and len(onsets) > 1:
+        # Pickup on the last groove onset: a scale step into the next root.
+        target = _nearest_pitch(pitch, (next_root,), (low, high), edo)
+        approach_pitch = _scale_step(target, -1 if target > pitch else 1, scale, edo)
+        approach = (onsets[-1], min(max(approach_pitch, low), high))
+        duration = min(duration, onsets[-1])
     events: list[NoteEvent] = []
     _append_event(
-        events,
-        ton=ton,
-        duration=duration,
-        pitch=pitch,
-        velocity=_unit_to_velocity(tension, decode_config),
-        expression=_unit_to_expression(tension, decode_config),
-        track="bass",
+        events, ton=ton, duration=duration, pitch=pitch,
+        velocity=velocity, expression=expression, track="bass",
     )
+    if approach is not None:
+        _append_event(
+            events, ton=ton + approach[0], duration=ticks_per_beat - approach[0],
+            pitch=approach[1], velocity=velocity, expression=expression, track="bass",
+        )
     return TrackStepResult(
         events=tuple(events),
         decoder_state=BassDecoderState(prev_pitch=pitch),
@@ -552,14 +646,13 @@ def gen_comping(
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> TrackStepResult[CompingDecoderState]:
     """Pure per-beat comping generator (REQ-11)."""
-    # Comping has no probabilistic activation gate (unlike bass/lead/drums),
-    # but the key is still advanced once per beat for a uniform contract.
+    # The key advances once per beat plus once per optional groove onset.
     key = key.next_key()
     if decode_config.comping_density <= 0.0:
         return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
 
     groove = _groove_token(state, vocabularies)
-    offsets = _family_offsets(groove, decode_config.subbeats_per_beat)
+    onsets = _groove_onsets(groove, decode_config.subbeats_per_beat, ticks_per_beat)
     tension = _tension_level(state, vocabularies)
     chord = _chord_token(state, vocabularies)
     pitch_classes = tuple(sorted(chord_pitch_classes(chord.root_pc, chord.quality, edo)))
@@ -584,11 +677,17 @@ def gen_comping(
         )
     next_voicing = tuple(sorted(voices))
 
+    # Always sound on strong beats and chord changes; every other onset is a
+    # seeded draw against comping_density.
+    strong = state.beat_in_bar in _strong_beats(state, vocabularies)
+    chord_changed = window.prev_state is None or window.prev_state.chord_id != state.chord_id
     events: list[NoteEvent] = []
-    for offset in offsets[: max(1, round(decode_config.comping_density * len(offsets)))]:
-        ton = (window.beat_index * ticks_per_beat) + (
-            (ticks_per_beat // decode_config.subbeats_per_beat) * offset
-        )
+    for slot, offset in enumerate(onsets):
+        if not (slot == 0 and (strong or chord_changed)):
+            unit, key = _activation_unit(key, decode_config, window, slot + 1)
+            if unit >= decode_config.comping_density:
+                continue
+        ton = (window.beat_index * ticks_per_beat) + offset
         for pitch in next_voicing:
             _append_event(
                 events,
@@ -637,6 +736,35 @@ def generate_comping_events(
     return _cleanup_events(events), next_key
 
 
+def _lead_walk(
+    state: BeatState,
+    window: BeatWindow,
+    pitch: int,
+    count: int,
+    decode_config: DecodeConfig,
+    vocabularies: Vocabularies,
+    edo: int,
+) -> list[int]:
+    """``count`` scale steps from ``pitch`` toward the next beat's head (turning at it)."""
+    if window.next_state is None or count <= 0:
+        return []
+    low, high = decode_config.lead_register
+    target = _nearest_pitch(
+        pitch, (_head_pitch_class(window.next_state, vocabularies, edo),), (low, high), edo
+    )
+    scale = _key_scale(state, vocabularies, edo)
+    notes: list[int] = []
+    current = pitch
+    for _ in range(count):
+        direction = 1 if target > current or (target == current and current < high) else -1
+        step = _scale_step(current, direction, scale, edo)
+        if not low <= step <= high:
+            step = _scale_step(current, -direction, scale, edo)
+        notes.append(step)
+        current = step
+    return notes
+
+
 def gen_lead(
     state: BeatState,
     window: BeatWindow,
@@ -649,10 +777,12 @@ def gen_lead(
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> TrackStepResult[LeadDecoderState]:
     """Pure per-beat lead generator (REQ-11)."""
-    activation_unit, key = _activation_unit(key, decode_config, window)
+    key = key.next_key()
     tension = _tension_level(state, vocabularies)
     strong = state.beat_in_bar in _strong_beats(state, vocabularies)
-    if not _should_emit(decode_config.lead_density, activation_unit, tension, strong=strong):
+    beats_per_bar = _meter_beats(state, vocabularies)
+    if not _plays_beat(key, decode_config, window, beats_per_bar, decode_config.lead_density,
+                       strong=strong, track="lead", beat_in_bar=state.beat_in_bar):
         return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
     head = _head_label(state, vocabularies)
     if head == "rest" and state.boundary_lvl == 0:
@@ -674,16 +804,31 @@ def gen_lead(
     )
     ton = window.beat_index * ticks_per_beat
     duration = ticks_per_beat if state.boundary_lvl > 0 else ticks_per_beat // 2
-    events: list[NoteEvent] = []
-    _append_event(
-        events,
-        ton=ton,
-        duration=duration,
-        pitch=pitch,
-        velocity=_unit_to_velocity(tension, decode_config),
-        expression=_unit_to_expression(tension, decode_config),
-        track="lead",
+    velocity = _unit_to_velocity(tension, decode_config)
+    expression = _unit_to_expression(tension, decode_config)
+    onsets = _groove_onsets(
+        _groove_token(state, vocabularies), decode_config.subbeats_per_beat, ticks_per_beat
     )
+    # Motif: which groove onsets after the head carry a note. Drawn per phrase,
+    # so every bar of the phrase repeats the rhythm (0-3 extra notes per beat).
+    slots = [
+        slot for slot in range(1, len(onsets))
+        if _phrase_unit(key, decode_config, window, beats_per_bar,
+                        f"lead.{state.beat_in_bar}.{slot}") < 0.6 * decode_config.lead_density
+    ]
+    walk = _lead_walk(state, window, pitch, len(slots), decode_config, vocabularies, edo)
+    starts = [0] + [onsets[slot] for slot in slots[:len(walk)]]
+    pitches = [pitch] + walk
+    if walk:
+        duration = starts[1]
+    events: list[NoteEvent] = []
+    for index, (start, note) in enumerate(zip(starts, pitches)):
+        end = starts[index + 1] if index + 1 < len(starts) else (
+            duration if index == 0 else ticks_per_beat)
+        _append_event(
+            events, ton=ton + start, duration=end - start, pitch=note,
+            velocity=velocity, expression=expression, track="lead",
+        )
     return TrackStepResult(
         events=tuple(events), decoder_state=LeadDecoderState(prev_pitch=pitch), key=key
     )
@@ -735,35 +880,59 @@ def gen_drums(
     to satisfy the shared `TrackGenerator` call signature -- drum pitches are
     fixed MIDI numbers, not EDO-relative."""
     del edo
-    activation_unit, key = _activation_unit(key, decode_config, window)
+    key = key.next_key()
     tension = _tension_level(state, vocabularies)
     strong = state.beat_in_bar in _strong_beats(state, vocabularies)
-    if not _should_emit(decode_config.drum_density, activation_unit, tension, strong=strong):
+    beats_per_bar = _meter_beats(state, vocabularies)
+    phrase_beats = PHRASE_BARS * beats_per_bar
+    fill = window.next_state is not None and (window.beat_index + 1) % phrase_beats == 0
+    if not _plays_beat(key, decode_config, window, beats_per_bar, decode_config.drum_density,
+                       strong=strong or fill, track="drums", beat_in_bar=state.beat_in_bar):
         return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
 
     step_ticks = ticks_per_beat // decode_config.subbeats_per_beat
-    groove = _groove_token(state, vocabularies)
-    offsets = _family_offsets(groove, decode_config.subbeats_per_beat)
-    offset_count = max(1, round(decode_config.drum_density * len(offsets)))
+    onsets = _groove_onsets(
+        _groove_token(state, vocabularies), decode_config.subbeats_per_beat, ticks_per_beat
+    )
+    # Phrases are every PHRASE_BARS bars by position: the planner marks every
+    # downbeat as a boundary, so boundary_lvl cannot place crashes or fills.
+    # Crash opens a phrase, a tom fill closes it, an open hat closes each bar.
+    # Hats and an off-beat kick are drawn per phrase, so each phrase keeps one
+    # bar pattern and the next phrase may change it.
+    phrase_start = window.beat_index % phrase_beats == 0
+    bar_end = state.beat_in_bar == beats_per_bar - 1
+    velocity = _unit_to_velocity(tension, decode_config)
+    expression = _unit_to_expression(tension, decode_config)
     events: list[NoteEvent] = []
-    for offset in offsets[:offset_count]:
-        ton = (window.beat_index * ticks_per_beat) + (offset * step_ticks)
-        pitch = (
-            DRUM_PITCHES["kick"] if strong and offset == 0 else DRUM_PITCHES["hat_closed"]
-        )
-        if offset == 0 and not strong:
-            pitch = DRUM_PITCHES["snare"]
-        if state.boundary_lvl > 1 and offset == 0:
-            pitch = DRUM_PITCHES["kick"]
-        _append_event(
-            events,
-            ton=ton,
-            duration=max(step_ticks // 2, 1),
-            pitch=pitch,
-            velocity=_unit_to_velocity(tension, decode_config),
-            expression=_unit_to_expression(tension, decode_config),
-            track="drums",
-        )
+    for slot, offset in enumerate(onsets):
+        if slot == 0:
+            pitches = [DRUM_PITCHES["kick"] if strong or state.boundary_lvl > 1 else DRUM_PITCHES["snare"]]
+            if phrase_start:
+                pitches.append(DRUM_PITCHES["crash"])
+        elif fill:
+            # Descending toms ending on the low tom at the last onset.
+            toms = ("tom_high", "tom_mid", "tom_low")
+            pitches = [DRUM_PITCHES[toms[max(0, len(toms) - (len(onsets) - slot))]]]
+        else:
+            pattern = f"drums.{state.beat_in_bar}.{slot}"
+            last_slot = slot == len(onsets) - 1
+            pitches = []
+            if _phrase_unit(key, decode_config, window, beats_per_bar, pattern) < decode_config.drum_density:
+                pitches.append(DRUM_PITCHES["hat_open" if bar_end and last_slot else "hat_closed"])
+            if (not strong and last_slot and _phrase_unit(
+                    key, decode_config, window, beats_per_bar, f"{pattern}.kick")
+                    < 0.3 * decode_config.drum_density):
+                pitches.append(DRUM_PITCHES["kick"])
+        for pitch in pitches:
+            _append_event(
+                events,
+                ton=(window.beat_index * ticks_per_beat) + offset,
+                duration=max(step_ticks // 2, 1),
+                pitch=pitch,
+                velocity=velocity,
+                expression=expression,
+                track="drums",
+            )
     return TrackStepResult(events=tuple(events), decoder_state=decoder_state, key=key)
 
 
@@ -853,8 +1022,11 @@ def decode_path_to_score(
             )
     events = list(comping) + list(bass) + list(lead) + list(drums)
     _logger.info(f"Decoded {len(events)} note events ({len(states)} beats)")
+    meter_label = vocabularies.meters.token_for_id(states[0].meter_id).label if states else "4/4"
+    numerator, denominator = (int(part) for part in meter_label.split("/"))
     return Score(
         note_events=_cleanup_events(events),
         ticks_per_beat=ticks_per_beat,
         tempo_bpm=tempo_bpm,
+        time_signature=(numerator, denominator),
     ), next_key

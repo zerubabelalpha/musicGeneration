@@ -16,7 +16,10 @@ from aimusic.theory.tonal import (
     ExistingTonalMetric,
     root_distance,
     chord_distance,
+    diatonic_pitch_classes,
+    get_fifth_steps,
     nearest_roots_for_metric,
+    pc,
 )
 from aimusic.core.vocab import (
     DEFAULT_VOCABULARIES,
@@ -597,6 +600,83 @@ def cadential_harmonic_motion_feature(
     return 0.0
 
 
+def harmonic_rhythm_feature(
+    prev_state: BeatState,
+    next_state: BeatState,
+    t: int,
+    window: Optional[TransitionWindow] = None,
+    meters: Optional[Mapping[int, MeterSpec]] = None,
+    vocabularies: Optional[Vocabularies] = None,
+    edo: Optional[int] = None,
+    *,
+    tonal_metric: TonalMetric | None = None,
+) -> float:
+    """Chords change on downbeats and hold within the bar (GTTM harmonic rhythm).
+
+    Counterweights ``harmonic_chord_proximity``, which alone makes "never
+    change chord" the optimum path. New chords are preferred diatonic to the key.
+    """
+    del t, window, tonal_metric
+    resolved_vocabs = _resolve_vocabularies(vocabularies)
+    prev_chord = _chord_token(prev_state, resolved_vocabs)
+    chord = _chord_token(next_state, resolved_vocabs)
+    key = _key_token(next_state, resolved_vocabs)
+    if prev_chord is None or chord is None or key is None:
+        return 0.0
+    # Only a new root is harmonic motion; maj/min/7 recolouring is not.
+    changed = prev_chord.root_pc != chord.root_pc
+    if next_state.beat_in_bar == 0:
+        score = 1.2 if changed else -0.6
+    elif state_is_strong_beat(next_state, _resolve_meters(meters, resolved_vocabs)):
+        score = 0.3 if changed else 0.0
+    else:
+        score = -0.5 if changed else 0.2
+    resolved_edo = _resolve_edo(resolved_vocabs, edo)
+    if changed and chord.root_pc not in diatonic_pitch_classes(key.root_pc, resolved_edo):
+        score -= 1.0
+    return score
+
+
+# Harmonic function per bar of a 4-bar phrase, as fifths above the tonic:
+# tonic (I, vi) -> pre-dominant (IV, ii) -> pre-dominant (ii, vi) -> dominant (V).
+PHRASE_BARS = 4
+PHRASE_FUNCTIONS: tuple[frozenset[int], ...] = (
+    frozenset({0, 3}), frozenset({-1, 2}), frozenset({2, 3}), frozenset({1}),
+)
+
+
+def phrase_harmony_feature(
+    prev_state: BeatState,
+    next_state: BeatState,
+    t: int,
+    window: Optional[TransitionWindow] = None,
+    meters: Optional[Mapping[int, MeterSpec]] = None,
+    vocabularies: Optional[Vocabularies] = None,
+    edo: Optional[int] = None,
+    *,
+    tonal_metric: TonalMetric | None = None,
+) -> float:
+    """Reward the bar's expected function in a 4-bar phrase (I - IV/ii - ii/vi - V).
+
+    The energy only sees one beat back, so it cannot count distinct roots; the
+    bar position (``t + 1`` is the target beat) gives each bar a different
+    target, which is what moves the plan beyond I <-> IV.
+    """
+    del prev_state, window, tonal_metric
+    if next_state.beat_in_bar != 0:
+        return 0.0
+    resolved_vocabs = _resolve_vocabularies(vocabularies)
+    chord = _chord_token(next_state, resolved_vocabs)
+    key = _key_token(next_state, resolved_vocabs)
+    if chord is None or key is None:
+        return 0.0
+    resolved_edo = _resolve_edo(resolved_vocabs, edo)
+    fifth = get_fifth_steps(resolved_edo)
+    bar = ((t + 1) // beats_per_bar(next_state.meter_id, meters)) % PHRASE_BARS
+    targets = PHRASE_FUNCTIONS[bar]
+    return 0.6 if any(pc(key.root_pc + k * fifth, resolved_edo) == chord.root_pc for k in targets) else 0.0
+
+
 def role_meter_alignment_feature(
     prev_state: BeatState,
     next_state: BeatState,
@@ -798,6 +878,14 @@ FEATURE_REGISTRY: Dict[str, GTTMFeatureSpec] = {
     "cadential_harmonic_motion": GTTMFeatureSpec(
         "cadential_harmonic_motion", "harmonic", cadential_harmonic_motion_feature, 1.0,
         FeatureContextRequirement.PREVIOUS_CURRENT,
+    ),
+    "harmonic_rhythm": GTTMFeatureSpec(
+        "harmonic_rhythm", "harmonic", harmonic_rhythm_feature, 1.0,
+        FeatureContextRequirement.PREVIOUS_CURRENT,
+    ),
+    "phrase_harmony": GTTMFeatureSpec(
+        "phrase_harmony", "harmonic", phrase_harmony_feature, 1.0,
+        FeatureContextRequirement.CURRENT,
     ),
     "role_meter_alignment": GTTMFeatureSpec(
         "role_meter_alignment", "prolongational_role", role_meter_alignment_feature, 1.0,
